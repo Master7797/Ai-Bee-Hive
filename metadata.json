@@ -1,0 +1,6 @@
+{
+  "name": "AI Bee Hive",
+  "description": "An Autonomous Multi-Agent AI Operating System that automatically creates, manages, and executes collaborative teams of specialized AI agents with a visual workflow canvas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
