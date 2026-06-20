@@ -1,7 +1,6 @@
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -15,98 +14,64 @@ app.use((req, res, next) => {
 
 const PORT = 3000;
 
-// Initialize GoogleGenAI SDK safely
-const getGeminiClient = () => {
-  const apiKey = process.env.GEMINI_API_KEY;
+// Initialize Ollama Cloud API client
+const getOllamaClient = () => {
+  const apiKey = process.env.OLLAMA_API_KEY;
+  const baseUrl = process.env.OLLAMA_BASE_URL || "https://api.ollama.cloud/v1";
   if (!apiKey) {
-    console.warn("GEMINI_API_KEY environment variable is not defined; server-side Gemini calls may fail.");
+    console.warn("OLLAMA_API_KEY environment variable is not defined; server-side Ollama calls may fail.");
   }
-  return new GoogleGenAI({
-    apiKey: apiKey || "",
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
+  return { apiKey: apiKey || "", baseUrl };
 };
 
 function normalizeModelName(modelName: string): string {
   const normalized = (modelName || "").trim().toLowerCase();
-  if (!normalized) return "gemini-3.5-flash";
-
-  // Map prohibited/deprecated Gemini models to modern Gemini models.
-  if (
-    normalized.includes("1.5-pro") ||
-    normalized.includes("2.5-pro") ||
-    normalized.includes("2.0-pro") ||
-    normalized.includes("3-pro") ||
-    normalized === "gemini-pro"
-  ) {
-    return "gemini-3.1-pro-preview"; // Modern reasoning model
-  }
-  if (
-    normalized.includes("1.5-flash") ||
-    normalized.includes("2.0-flash") ||
-    normalized.includes("flash")
-  ) {
-    return "gemini-3.5-flash"; // Modern standard model
-  }
+  if (!normalized) return process.env.OLLAMA_MODEL || "gpt-oss:20b-cloud";
   return modelName;
 }
 
 async function generateContentWithFallback(
-  ai: any,
+  client: any,
   targetModel: string,
   params: { contents: any; config: any }
 ) {
   const activeModel = normalizeModelName(targetModel);
-  const fallbackList: string[] = [];
-  const modelLower = activeModel.toLowerCase();
-  if (modelLower.includes("gemini")) {
-    if (modelLower.includes("3.1-pro")) {
-      fallbackList.push("gemini-3.5-flash");
-    } else {
-      fallbackList.push("gemini-3.1-pro-preview");
-    }
-  }
 
   try {
-    return await ai.models.generateContent({
-      model: activeModel,
-      ...params,
+    const response = await fetch(`${client.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${client.apiKey}`,
+        "Content-Type": "application/json",
+        "User-Agent": "aistudio-build",
+      },
+      body: JSON.stringify({
+        model: activeModel,
+        messages: [
+          {
+            role: "system",
+            content: params.config.systemInstruction || "",
+          },
+          {
+            role: "user",
+            content: params.contents,
+          },
+        ],
+        temperature: 0.7,
+        max_tokens: 4096,
+      }),
     });
-  } catch (err: any) {
-    const errMsg = ((err.message || "") + " " + JSON.stringify(err)).toLowerCase();
-    const isTransient =
-      err.status === 503 ||
-      err.status === 429 ||
-      err.code === 503 ||
-      err.code === 429 ||
-      errMsg.includes("503") ||
-      errMsg.includes("429") ||
-      errMsg.includes("unavailable") ||
-      errMsg.includes("resourceexhausted") ||
-      errMsg.includes("high demand") ||
-      errMsg.includes("spike");
 
-    if (isTransient && fallbackList.length > 0) {
-      console.warn(`Primary model ${targetModel} failed with transient error: ${err.message}. Trying fallbacks: ${fallbackList.join(", ")}`);
-      for (const fallbackModel of fallbackList) {
-        if (fallbackModel === targetModel) continue;
-        try {
-          console.log(`Fallback: Attempting to call ${fallbackModel}...`);
-          const response = await ai.models.generateContent({
-            model: fallbackModel,
-            ...params,
-          });
-          console.log(`Fallback SUCCESS using model ${fallbackModel}.`);
-          return response;
-        } catch (fallbackErr: any) {
-          console.warn(`Fallback to ${fallbackModel} failed: ${fallbackErr.message || fallbackErr}`);
-        }
-      }
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({}));
+      throw new Error(`Ollama API error: ${response.status} - ${JSON.stringify(errorData)}`);
     }
+
+    const data = await response.json();
+    const content = data.choices?.[0]?.message?.content || "";
+    return { text: content };
+  } catch (err: any) {
+    console.error(`Error calling Ollama Cloud model ${targetModel}:`, err.message);
     throw err;
   }
 }
@@ -180,21 +145,15 @@ app.all("/api/orchestrate", async (req, res) => {
       return res.status(400).json({ error: "Prompt is required for orchestration." });
     }
 
-    const activeApiKey = customApiKey || process.env.GEMINI_API_KEY;
+    const activeApiKey = customApiKey || process.env.OLLAMA_API_KEY;
+    const baseUrl = process.env.OLLAMA_BASE_URL || "https://api.ollama.cloud/v1";
     if (!activeApiKey) {
       return res.status(400).json({
-        error: "Missing Google Gemini API Key. Please click the Settings gear icon (the Settings button in the sidebar) and input your Google Gemini API Key in the BYOK Credentials section."
+        error: "Missing Ollama Cloud API Key. Please click the Settings gear icon (the Settings button in the sidebar) and input your Ollama Cloud API Key in the BYOK Credentials section."
       });
     }
 
-    const ai = new GoogleGenAI({
-      apiKey: activeApiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
+    const client = { apiKey: activeApiKey, baseUrl };
 
     const systemPrompt = `You are the Chief AI Orchestrator of AI Bee Hive.
 Your job is to decompose the user's high-level goal into a highly optimized, lean team of specialized collaborative AI agents.
@@ -211,77 +170,49 @@ To maximize performance and minimize generation latency:
 2. For workspaceFiles, ONLY generate very lightweight skeletal structures/outlines (less than 10 lines of text per file). DO NOT write large code boilerplates or extensive markdown text. The individual agents will write and populate these files during their execution phase later.
 3. Keep descriptions, instructions, and objectives clear, concise, and direct.
 
-Ensure coordinates (x, y) are spaced beautifully to form a visually striking graph layout on an 800x500 visual canvas.`;
+Ensure coordinates (x, y) are spaced beautifully to form a visually striking graph layout on an 800x500 visual canvas.
 
-    const orchestrateSchema = {
-      type: Type.OBJECT,
-      properties: {
-        topology: {
-          type: Type.STRING,
-          description: "One of: Linear, Hierarchical, Loop, Convergent, Conditional",
-        },
-        workflowNotes: {
-          type: Type.STRING,
-          description: "Explanation of why this topology was chosen and the execution plan.",
-        },
-        agents: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING, description: "Unique slug identifier (e.g. product-manager)" },
-              name: { type: Type.STRING, description: "Display name of the agent role (e.g. Product Manager)" },
-              role: { type: Type.STRING, description: "Narrow title definition of the role" },
-              objective: { type: Type.STRING, description: "The agent's specific target outcome" },
-              model: { type: Type.STRING, description: "Suggested model (e.g. gemini-3.5-flash, claude-3.5-sonnet, gpt-4o)" },
-              systemInstruction: { type: Type.STRING, description: "Optimized instructions detailing how they write outputs to the workspace file of their responsibility." },
-              tools: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: "List of tools requested: Web Search, Code Execution, File Writer, Synthesis Engine",
-              },
-              x: { type: Type.NUMBER, description: "X coordinate (50 - 750) for the node canvas" },
-              y: { type: Type.NUMBER, description: "Y coordinate (50 - 450) for the node canvas" },
-            },
-            required: ["id", "name", "role", "objective", "model", "systemInstruction", "tools", "x", "y"],
-          },
-        },
-        connections: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING, description: "Unique connection ID (e.g., c1)" },
-              source: { type: Type.STRING, description: "Source agent ID" },
-              target: { type: Type.STRING, description: "Target agent ID" },
-              label: { type: Type.STRING, description: "Label for the edge showing what is passed (e.g., Specs, Code, Feedback)" },
-            },
-            required: ["id", "source", "target"],
-          },
-        },
-        workspaceFiles: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING, description: "Relative file path and extension (e.g. workspace/specs.md)" },
-              content: { type: Type.STRING, description: "Initial file layout or empty template code" },
-            },
-            required: ["name", "content"],
-          },
-        },
-      },
-      required: ["topology", "workflowNotes", "agents", "connections", "workspaceFiles"],
-    };
+Return a valid JSON object with the following structure:
+{
+  "topology": "Linear|Hierarchical|Loop|Convergent|Conditional",
+  "workflowNotes": "Explanation of topology choice",
+  "agents": [
+    {
+      "id": "unique-slug",
+      "name": "Display Name",
+      "role": "Narrow role definition",
+      "objective": "Specific target outcome",
+      "model": "gpt-oss:20b-cloud",
+      "systemInstruction": "How to write outputs",
+      "tools": ["Web Search", "Code Execution"],
+      "x": 200,
+      "y": 250
+    }
+  ],
+  "connections": [
+    {
+      "id": "c1",
+      "source": "agent-id-1",
+      "target": "agent-id-2",
+      "label": "What is passed"
+    }
+  ],
+  "workspaceFiles": [
+    {
+      "name": "workspace/specs.md",
+      "content": "Initial content"
+    }
+  ]
+}`;
 
-    const targetModel = orchestratorModel || "gemini-3.5-flash";
-    const response = await generateContentWithFallback(ai, targetModel, {
+    const targetModel = orchestratorModel || process.env.OLLAMA_MODEL || "gpt-oss:20b-cloud";
+    const response = await generateContentWithFallback(client, targetModel, {
       contents: `Design a multi-agent team and workflow for this task: "${prompt}"
-      Budget constraint: Max cost $${budgetSettings?.maxCost || 5.0}.`,
+      Budget constraint: Max cost $${budgetSettings?.maxCost || 5.0}.
+      
+      Return ONLY a valid JSON object, no markdown formatting.`,
       config: {
         systemInstruction: systemPrompt,
-        responseMimeType: "application/json",
-        responseSchema: orchestrateSchema,
       },
     });
 
@@ -304,29 +235,23 @@ app.all("/api/execute-node", async (req, res) => {
       precedingInputs,
       workspaceFiles,
       userComments,
-      customApiKey, // If user brings their own key for Gemini on the frontend
+      customApiKey,
     } = req.body;
 
     if (!agent) {
       return res.status(400).json({ error: "Agent configuration is required for execution." });
     }
 
-    // Determine API Key source (BYOK or system standard)
-    const activeApiKey = customApiKey || process.env.GEMINI_API_KEY;
+    const activeApiKey = customApiKey || process.env.OLLAMA_API_KEY;
+    const baseUrl = process.env.OLLAMA_BASE_URL || "https://api.ollama.cloud/v1";
     if (!activeApiKey) {
       return res.status(400).json({
-        error: "Missing Google Gemini API Key. Please click the Settings gear icon (the Settings button in the sidebar) and input your Google Gemini API Key in the BYOK Credentials section."
+        error: "Missing Ollama Cloud API Key. Please click the Settings gear icon (the Settings button in the sidebar) and input your Ollama Cloud API Key in the BYOK Credentials section."
       });
     }
 
-    const ai = new GoogleGenAI({
-      apiKey: activeApiKey,
-      httpOptions: {
-        headers: { "User-Agent": "aistudio-build" },
-      },
-    });
+    const client = { apiKey: activeApiKey, baseUrl };
 
-    // Provide context of files and other agents
     const filesContext = workspaceFiles && workspaceFiles.length > 0
       ? workspaceFiles.map((f: any) => `### FILE: ${f.name}\n${f.content || "(empty)"}`).join("\n\n")
       : "No files present in workspace yet.";
@@ -343,8 +268,8 @@ You must return a raw JSON object containing three fields:
 2. "fileUpdates": An array of objects: { name: string, content: string, changeType: "create" | "update" | "delete" }, describing files you modified or created. Keep the file paths exact!
 3. "tokenEstimates": { inputTokens: number, outputTokens: number }, representing roughly your input/output sizes.`;
 
-    const targetModel = agent.model || "gemini-3.5-flash";
-    const response = await generateContentWithFallback(ai, targetModel, {
+    const targetModel = agent.model || process.env.OLLAMA_MODEL || "gpt-oss:20b-cloud";
+    const response = await generateContentWithFallback(client, targetModel, {
       contents: `Execute your agent task.
 Current Workspace files:
 ${filesContext}
@@ -366,7 +291,6 @@ Return a valid JSON output matching:
 }`,
       config: {
         systemInstruction,
-        responseMimeType: "application/json",
       },
     });
 
